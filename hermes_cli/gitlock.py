@@ -760,6 +760,24 @@ _TAG_REFRESH_TIMEOUT_SECONDS = 30
 _HISTORY_FETCH_TIMEOUT_SECONDS = 900
 
 
+def may_convert_to_blobless(local_config, remote: str) -> bool:
+    """Do not overwrite a remote's existing promisor settings."""
+    return local_config(
+        "--get-regexp", rf"^remote\.{re.escape(remote)}\.(promisor|partialclonefilter)$",
+    ).returncode == 1
+
+
+def undo_failed_blobless_conversion(local_config, remote: str) -> None:
+    """Remove only the settings our failed fetch could have created."""
+    for key, value in (("partialclonefilter", "blob:none"), ("promisor", "true")):
+        try:
+            result = local_config("--unset-all", f"remote.{remote}.{key}", f"^{value}$")
+            if result.returncode not in (0, 5):
+                logger.warning("Could not roll back remote.%s.%s after failed fetch", remote, key)
+        except (OSError, subprocess.SubprocessError):
+            logger.warning("Could not roll back remote.%s.%s after failed fetch", remote, key, exc_info=True)
+
+
 def fetch_full_commit_graph(repo_root: Path, *extra_refspecs: str, **run_kwargs) -> bool:
     """Refresh release tags and fill shallow history before publishing identity.
 
@@ -773,6 +791,7 @@ def fetch_full_commit_graph(repo_root: Path, *extra_refspecs: str, **run_kwargs)
     ``--depth`` fetch already has its history and stays full. The converted clone's existing packs
     are marked as partial-clone packs, or every later fetch crashes on git 2.53+ (#124272).
     It converts to ``blob:none``, the layout installers make (see ``convert_treeless_checkout``).
+    A failed conversion does not leave a promisor remote configured.
     Returns whether the checkout was unshallowed; fetch failures raise subprocess errors.
     """
     shallow_path = _shallow_file_path(repo_root)
@@ -784,6 +803,16 @@ def fetch_full_commit_graph(repo_root: Path, *extra_refspecs: str, **run_kwargs)
     fetch_filter = _partial_clone_filter(repo_root, **run_kwargs)
     converts = fetch_filter is None and shallow and bool(_batch_missing_parents(
         repo_root, shallow_path.read_text(encoding="utf-8-sig").split()))
+    # Do not implicitly overwrite an operator's explicit promisor settings.
+    def local_config(*args):
+        return run_git(
+            ["git"], ["config", "--local", *args], cwd=str(repo_root),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, **run_kwargs,
+        )
+
+    if converts:
+        converts = may_convert_to_blobless(local_config, "origin")
     if converts:
         fetch_filter = "blob:none"
     try:
@@ -795,8 +824,15 @@ def fetch_full_commit_graph(repo_root: Path, *extra_refspecs: str, **run_kwargs)
             encoding="utf-8", errors="replace",
             timeout=_HISTORY_FETCH_TIMEOUT_SECONDS if shallow else _TAG_REFRESH_TIMEOUT_SECONDS, **run_kwargs,
         )
-    finally:
-        # git writes the partial-clone config before it fetches, so a failed fetch converts too.
+    except (OSError, subprocess.SubprocessError):
+        if converts:
+            # Git writes these two keys before contacting the remote. Remove
+            # only the values this fetch could have created. Keep pack markers
+            # for Git's promisor pack recovery; without a promisor they are inert.
+            mark_unmarked_packs_promisor(repo_root)
+            undo_failed_blobless_conversion(local_config, "origin")
+        raise
+    else:
         if converts:
             mark_unmarked_packs_promisor(repo_root)
             disable_tree0_auto_maintenance(repo_root)

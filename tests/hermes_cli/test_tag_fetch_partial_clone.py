@@ -14,6 +14,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from hermes_cli.gitlock import fetch_full_commit_graph
 
 
@@ -86,6 +88,27 @@ def test_tag_fetch_preserves_a_non_default_partial_clone_filter(tmp_path):
 
     assert _git(checkout, "config", "--get", "remote.origin.partialclonefilter") == "blob:none"
     assert "v0.21.6" in _git(checkout, "tag", "--list")
+
+
+@pytest.mark.parametrize("consumer", ["update", "worktree"])
+def test_unavailable_origin_leaves_shallow_clone_non_promisor(tmp_path, consumer):
+    """An unavailable remote cannot silently convert a checkout (#159011)."""
+    from hermes_cli.worktree_ops import _deepen_shallow_repo
+
+    server = _server_repo(tmp_path)
+    checkout = _clone(tmp_path, server, "shallow", "--depth=1", "--no-tags")
+    _git(checkout, "remote", "set-url", "origin", (tmp_path / "missing").as_uri())
+    assert not _has_promisor_config(checkout)
+
+    if consumer == "update":
+        with pytest.raises(subprocess.CalledProcessError):
+            fetch_full_commit_graph(checkout)
+    else:
+        assert not _deepen_shallow_repo(str(checkout))
+
+    assert _git(checkout, "rev-parse", "--is-shallow-repository") == "true"
+    assert _config_values(checkout, "remote.origin.promisor") == []
+    assert _config_values(checkout, "remote.origin.partialclonefilter") == []
 
 
 def test_a_tag_refresh_is_bounded_short_and_a_history_fill_keeps_the_long_budget(tmp_path, monkeypatch):

@@ -596,9 +596,10 @@ def _repo_is_shallow(repo_path: str, timeout: int = 5) -> bool:
 
 
 def _deepen_shallow_repo(repo_root: str, timeout: int = 600) -> bool:
-    """Blobless unshallow so history verdicts are correct -> whether the repo is non-shallow afterwards.
+    """Unshallow so history verdicts are correct -> whether the repo is non-shallow afterwards.
 
-    Falls back to a plain ``--unshallow`` if the server rejects filters. Background paths only.
+    Try blobless where safe, but leave a full clone's config unchanged if its
+    filtered fetch fails. Fall back to the remote's existing fetch behavior.
     """
     if not _repo_is_shallow(repo_root):
         return True
@@ -611,25 +612,41 @@ def _deepen_shallow_repo(repo_root: str, timeout: int = 600) -> bool:
         names = [r.strip() for r in remotes.splitlines() if r.strip()]
         remote = "origin" if "origin" in names else names[0]
 
+        from hermes_cli.gitlock import (
+            mark_unmarked_packs_promisor,
+            may_convert_to_blobless,
+            undo_failed_blobless_conversion,
+        )
+
+        def local_config(*args):
+            return _git(["config", "--local", *args], repo_root, env=env, executable=git)
+
+        def fetch(*extra: str):
+            # Unattended fetch: repo-level core.sshCommand / credential.helper must not run.
+            return _git(
+                ["fetch", *UPLOAD_PACK_ARGS, "--no-recurse-submodules", remote, "--unshallow", *extra],
+                repo_root, timeout=timeout, stdin=subprocess.DEVNULL, env=env, executable=git,
+            )
+
         try:
-            attempts = (["--filter=blob:none"], []) if supports_no_lazy_fetch(git, env) else ([],)
-            for extra in attempts:
+            use_filter = supports_no_lazy_fetch(git, env) and may_convert_to_blobless(local_config, remote)
+            if use_filter:
                 try:
-                    # Unattended fetch: a repo-level core.sshCommand / credential.helper must not run.
-                    result = _git(["fetch", *UPLOAD_PACK_ARGS, "--no-recurse-submodules", remote, "--unshallow",
-                                   *extra], repo_root,
-                                  timeout=timeout, stdin=subprocess.DEVNULL, env=env, executable=git)
-                except subprocess.TimeoutExpired:
-                    return False
-                if result.returncode == 0:
-                    break
-                logger.debug("git fetch --unshallow%s failed: %s", " " + " ".join(extra) if extra else "",
-                             result.stderr.strip()[-500:])
+                    result = fetch("--filter=blob:none")
+                except (OSError, subprocess.SubprocessError):
+                    undo_failed_blobless_conversion(local_config, remote)
+                    raise
+                if result.returncode:
+                    undo_failed_blobless_conversion(local_config, remote)
+                    logger.debug("filtered git fetch --unshallow failed: %s", result.stderr.strip()[-500:])
+            if not use_filter or result.returncode:
+                result = fetch()
+                if result.returncode:
+                    logger.debug("git fetch --unshallow failed: %s", result.stderr.strip()[-500:])
+        except subprocess.TimeoutExpired:
+            return False
         finally:
-            # The filtered attempt makes the clone partial (git writes the config before fetching,
-            # so even when it fails); its old packs need the marker or git 2.53+ crashes every
-            # later fetch (#124272). Markers are inert in a clone without a promisor remote.
-            from hermes_cli.gitlock import mark_unmarked_packs_promisor
+            # Still repair old packs for existing partial clones (#124272).
             mark_unmarked_packs_promisor(Path(repo_root))
     except Exception as e:
         logger.debug("Deepening shallow repo failed (non-fatal): %s", e)
